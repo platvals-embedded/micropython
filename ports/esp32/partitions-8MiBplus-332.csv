@@ -1,0 +1,10 @@
+# 8MiB app-in-image (3/3/2) — frozen 배포 전략 전용.
+# ota_0/ota_1 = 3MB each (micropython + frozen .py + gzip www, A/B 함께 롤백),
+# 나머지 ~1.9MB = user filesystem(데이터). 앱은 vfs 가 아니라 펌웨어에 있음.
+# vfs_ab 전략은 partitions-8MiBplus-ota.csv(2.44/2.44/3, 앱은 vfs) 사용.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x4000,
+otadata,  data, ota,     0xd000,   0x2000,
+phy_init, data, phy,     0xf000,   0x1000,
+ota_0,    app,  ota_0,   0x10000,  0x300000,
+ota_1,    app,  ota_1,   0x310000, 0x300000,

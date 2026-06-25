@@ -4,7 +4,10 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
 
-# Partition table — 3MiB firmware region, the rest (~5MiB) is the user filesystem.
+# Partition table — OTA A/B: ota_0/ota_1 each ~2.44MB (micropython.bin ~1.82MB
+# fits) + ~3MB user filesystem. Firmware OTA rollback via esp32.Partition
+# (mark_app_valid_cancel_rollback). See esp32c5wroom/src/ota_fw.py.
 
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-8MiBplus.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-8MiBplus-ota.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

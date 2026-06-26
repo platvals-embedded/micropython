@@ -27,10 +27,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "esp_log.h"
 #include <string.h>
 
-static const char *TAG = "uhci_mp";   /* ESP_LOGx 태그 — 시리얼 콘솔에 런타임 진단 출력 */
+/* 진단 출력은 mp_printf(&mp_plat_print, ...) 로 — MicroPython print() 와 같은 콘솔 채널이라
+   IDF 로그레벨(CONFIG_LOG_DEFAULT_LEVEL=ERROR 라 ESP_LOGI 억제됨)과 무관하게 항상 보인다. */
 
 #define UHCI_RING_SIZE   2048u            /* C-side RX 바이트 ring (소비=read) */
 #define UHCI_DMA_RX_SIZE 1024u            /* mount 하는 DMA 수신버퍼(프레임 1개분 여유) */
@@ -90,7 +90,6 @@ static bool uhci_rx_cb(uhci_controller_handle_t ctrl, const uhci_rx_event_data_t
 /* ── rx 태스크: EOF 마다 uhci_receive 재-mount (uhci_receive 는 ISR-safe 아님) ── */
 static void uhci_rx_task(void *arg) {
     uhci_uart_obj_t *s = (uhci_uart_obj_t *)arg;
-    ESP_LOGI(TAG, "rx task start (port=%d)", s->uart_port);
     (void)uhci_receive(s->ctrl, s->dma_rx, UHCI_DMA_RX_SIZE);   /* 초기 mount */
     while (s->running) {
         /* 100ms 타임아웃 — sem 을 놓쳐도 running 을 주기 점검(deinit 종료 보장). */
@@ -160,8 +159,8 @@ static mp_obj_t uhci_uart_make_new(const mp_obj_type_t *type, size_t n_args, siz
     check_esp_err(uhci_register_event_callbacks(s->ctrl, &cbs, s));
 
     xTaskCreate(uhci_rx_task, "uhci_rx", 3072, s, 12, &s->rx_task);
-    ESP_LOGI(TAG, "Uart(port=%d baud=%d tx=%d rx=%d) ready",
-             s->uart_port, args[ARG_baud].u_int, args[ARG_tx].u_int, args[ARG_rx].u_int);
+    mp_printf(&mp_plat_print, "[uhci] ready port=%d baud=%d tx=%d rx=%d\n",
+              s->uart_port, args[ARG_baud].u_int, args[ARG_tx].u_int, args[ARG_rx].u_int);
     return MP_OBJ_FROM_PTR(s);
 }
 
@@ -252,8 +251,8 @@ static mp_obj_t uhci_uart_deinit(mp_obj_t self_in) {
     if (s->dma_rx) { heap_caps_free(s->dma_rx); s->dma_rx = NULL; }
     if (s->tx_buf) { heap_caps_free(s->tx_buf); s->tx_buf = NULL; }
     s->irq_cb = MP_OBJ_NULL;
-    ESP_LOGI(TAG, "deinit (rx_evt=%u rx_bytes=%u tx=%u)",
-             (unsigned)s->rx_evt, (unsigned)s->rx_bytes, (unsigned)s->tx_cnt);
+    mp_printf(&mp_plat_print, "[uhci] deinit rx_evt=%u rx_bytes=%u tx=%u\n",
+              (unsigned)s->rx_evt, (unsigned)s->rx_bytes, (unsigned)s->tx_cnt);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(uhci_uart_deinit_obj, uhci_uart_deinit);

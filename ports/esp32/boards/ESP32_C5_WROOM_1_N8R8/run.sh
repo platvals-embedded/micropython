@@ -66,12 +66,19 @@ require_activate() {
 # 로 줘야 activate 의 is_sourced() 가 통과한다(아니면 "should be sourced"→exit 1).
 run_idf() {
     require_activate
+    # UHCI(UART DMA) USER_C_MODULE — 있으면 빌드에 포함(esp32c5wroom transport/uart_dma 가 사용).
+    # 없으면 무시(미포함). 모듈이 펌웨어에 있으면 ESP 측 registry 가 uart_dma 를 선택 가능.
+    local UM="$ESP32_DIR/usercmod/uhci/micropython.cmake"
+    [ -f "$UM" ] || UM=""
     # shellcheck disable=SC2016
-    ACT="$IDF_ACTIVATE" CWD="$ESP32_DIR" MPYX="$MPYCROSS_BIN" BRD="$BOARD" \
+    ACT="$IDF_ACTIVATE" CWD="$ESP32_DIR" MPYX="$MPYCROSS_BIN" BRD="$BOARD" UM="$UM" \
     bash -c '
         . "$ACT" >/dev/null || { echo "✗ IDF 활성화 실패: $ACT" >&2; exit 1; }
         export MICROPY_MPYCROSS="$MPYX"
         cd "$CWD" || exit 1
+        if [ -n "$UM" ]; then
+            exec python "$IDF_PATH/tools/idf.py" -D MICROPY_BOARD="$BRD" -D USER_C_MODULES="$UM" "$@"
+        fi
         exec python "$IDF_PATH/tools/idf.py" -D MICROPY_BOARD="$BRD" "$@"
     ' bash "$@"
 }

@@ -1,0 +1,251 @@
+/*
+ * uhci — MicroPython USER_C_MODULE: ESP32 UART DMA(UHCI) 백엔드.
+ *
+ * machine.UART 호환 API(read/write/any/irq)를 UHCI(UART DMA) 위에 제공해, ESP 쪽
+ * transport/uart_dma.py(UartDma) 가 그대로 얹히게 한다(같은 uart_framing 와이어).
+ * MicroPython 표준 UART 는 DMA 를 안 쓰므로(ISR+ring) 이 모듈로만 UART DMA 가 가능.
+ *
+ * 설계:
+ *   - uart_param_config + uart_set_pin 으로 UART 구성(uart_driver_install 안 함 — UHCI 가
+ *     같은 포트의 DMA 경로를 소유. machine.UART 와 같은 포트 동시 사용 불가).
+ *   - uhci_new_controller(idle_eof=1) → 프레임(idle) 단위 RX. uhci_receive 로 DMA 버퍼 mount.
+ *   - rx 콜백(ISR): 수신분을 C 바이트 ring 에 복사 + (EOF 면) re-arm 세마포어 give +
+ *     user irq 를 mp_sched_schedule 로 깨움. uhci_receive/transmit 는 ISR-safe 아님 →
+ *     re-arm 은 전용 rx 태스크(task context)에서 수행.
+ *   - read(n): ring 에서 논블로킹 drain → bytes|None. write(buf): DMA TX(정렬 버퍼).
+ *
+ * ★ 런타임(DMA 타이밍/정렬/re-arm 윈도우/IRAM)은 보드 bring-up 에서 검증 필요. 컴파일은
+ *   IDF 5.5.4 API 기준. uhci 모듈이 없으면 registry 가 uart_cpu 로 자동 폴백한다.
+ */
+#include "py/runtime.h"
+#include "py/mphal.h"
+#include "py/mperrno.h"
+
+#include "driver/uhci.h"
+#include "driver/uart.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include <string.h>
+
+#define UHCI_RING_SIZE   2048u            /* C-side RX 바이트 ring (소비=read) */
+#define UHCI_DMA_RX_SIZE 1024u            /* mount 하는 DMA 수신버퍼(프레임 1개분 여유) */
+#define UHCI_TX_SIZE     256u             /* DMA 송신버퍼(프레임 ≤ CTRL_INLINE_MSG_MAX) */
+#define UHCI_DMA_ALIGN   64u              /* 캐시라인 여유 정렬 */
+
+typedef struct _uhci_uart_obj_t {
+    mp_obj_base_t base;
+    uhci_controller_handle_t ctrl;
+    int uart_port;
+    uint8_t *ring;                        /* UHCI_RING_SIZE */
+    volatile uint32_t r_head, r_tail;     /* ISR 생산(tail), read 소비(head) */
+    uint8_t *dma_rx;                       /* DMA-capable mount 버퍼 */
+    uint8_t *tx_buf;                       /* DMA-capable 정렬 송신버퍼 */
+    SemaphoreHandle_t rearm;               /* ISR → rx 태스크: EOF 후 re-arm */
+    TaskHandle_t rx_task;
+    mp_obj_t irq_cb;                       /* user irq (mp_sched 로 호출) 또는 MP_OBJ_NULL */
+    volatile bool running;
+} uhci_uart_obj_t;
+
+const mp_obj_type_t uhci_uart_type;
+
+/* ── RX ring (SPSC: ISR=producer, read()=consumer) ─────────────────────────── */
+static inline uint32_t ring_count(uhci_uart_obj_t *s) {
+    return (s->r_tail - s->r_head);
+}
+static void ring_push(uhci_uart_obj_t *s, const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if ((s->r_tail - s->r_head) >= UHCI_RING_SIZE) {
+            s->r_head++;                   /* overflow → drop-oldest */
+        }
+        s->ring[s->r_tail % UHCI_RING_SIZE] = p[i];
+        s->r_tail++;
+    }
+}
+
+/* ── UHCI rx 콜백 (ISR/GDMA) — 수신분 ring 복사 + EOF 시 re-arm + irq 깨움 ── */
+static bool uhci_rx_cb(uhci_controller_handle_t ctrl, const uhci_rx_event_data_t *edata, void *user) {
+    uhci_uart_obj_t *s = (uhci_uart_obj_t *)user;
+    BaseType_t woken = pdFALSE;
+    if (edata->recv_size) {
+        ring_push(s, edata->data, (uint32_t)edata->recv_size);
+    }
+    if (edata->flags.totally_received) {
+        xSemaphoreGiveFromISR(s->rearm, &woken);   /* rx 태스크가 re-mount */
+    }
+    if (s->irq_cb != MP_OBJ_NULL) {
+        mp_sched_schedule(s->irq_cb, MP_OBJ_FROM_PTR(s));  /* asyncio 펌프 깨움 */
+    }
+    return woken == pdTRUE;
+}
+
+/* ── rx 태스크: EOF 마다 uhci_receive 재-mount (uhci_receive 는 ISR-safe 아님) ── */
+static void uhci_rx_task(void *arg) {
+    uhci_uart_obj_t *s = (uhci_uart_obj_t *)arg;
+    (void)uhci_receive(s->ctrl, s->dma_rx, UHCI_DMA_RX_SIZE);   /* 초기 mount */
+    while (s->running) {
+        if (xSemaphoreTake(s->rearm, portMAX_DELAY) == pdTRUE && s->running) {
+            (void)uhci_receive(s->ctrl, s->dma_rx, UHCI_DMA_RX_SIZE);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+/* ── 생성: uhci.Uart(uart_id, baud, tx=, rx=) ──────────────────────────────── */
+static mp_obj_t uhci_uart_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
+    enum { ARG_id, ARG_baud, ARG_tx, ARG_rx };
+    static const mp_arg_t allowed[] = {
+        { MP_QSTR_id,   MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 0} },
+        { MP_QSTR_baud, MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 115200} },
+        { MP_QSTR_tx,   MP_ARG_KW_ONLY | MP_ARG_INT,  {.u_int = -1} },
+        { MP_QSTR_rx,   MP_ARG_KW_ONLY | MP_ARG_INT,  {.u_int = -1} },
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed), allowed, args);
+
+    uhci_uart_obj_t *s = mp_obj_malloc_with_finaliser(uhci_uart_obj_t, &uhci_uart_type);
+    s->uart_port = args[ARG_id].u_int;
+    s->ctrl = NULL;
+    s->r_head = s->r_tail = 0;
+    s->irq_cb = MP_OBJ_NULL;
+    s->running = true;
+    s->rx_task = NULL;
+
+    /* UART 파라미터/핀 (driver_install 안 함 — UHCI 가 DMA 경로 소유) */
+    uart_config_t uc = {
+        .baud_rate = args[ARG_baud].u_int,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    check_esp_err(uart_param_config(s->uart_port, &uc));
+    check_esp_err(uart_set_pin(s->uart_port, args[ARG_tx].u_int, args[ARG_rx].u_int,
+                               UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    /* 버퍼: ring(일반), DMA rx/tx(DMA-capable 내부 RAM, 정렬) */
+    s->ring   = m_new(uint8_t, UHCI_RING_SIZE);
+    s->dma_rx = heap_caps_aligned_alloc(UHCI_DMA_ALIGN, UHCI_DMA_RX_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s->tx_buf = heap_caps_aligned_alloc(UHCI_DMA_ALIGN, UHCI_TX_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s->dma_rx || !s->tx_buf) {
+        mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("uhci dma buffer alloc"));
+    }
+    s->rearm = xSemaphoreCreateBinary();
+
+    uhci_controller_config_t cfg = {
+        .uart_port = s->uart_port,
+        .tx_trans_queue_depth = 4,
+        .max_receive_internal_mem = UHCI_DMA_RX_SIZE,
+        .max_transmit_size = UHCI_TX_SIZE,
+        .dma_burst_size = 32,
+        .rx_eof_flags.idle_eof = 1,        /* UART idle → 프레임 단위 RX 완료 */
+    };
+    check_esp_err(uhci_new_controller(&cfg, &s->ctrl));
+
+    uhci_event_callbacks_t cbs = { .on_rx_trans_event = uhci_rx_cb, .on_tx_trans_done = NULL };
+    check_esp_err(uhci_register_event_callbacks(s->ctrl, &cbs, s));
+
+    xTaskCreate(uhci_rx_task, "uhci_rx", 3072, s, 12, &s->rx_task);
+    return MP_OBJ_FROM_PTR(s);
+}
+
+/* ── read(n) → bytes|None (논블로킹 drain) ─────────────────────────────────── */
+static mp_obj_t uhci_uart_read(mp_obj_t self_in, mp_obj_t n_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    uint32_t want = mp_obj_get_int(n_in);
+    uint32_t have = ring_count(s);
+    uint32_t n = (want < have) ? want : have;
+    if (n == 0) {
+        return mp_const_none;              /* machine.UART.read 호환(없으면 None) */
+    }
+    vstr_t v; vstr_init_len(&v, n);
+    for (uint32_t i = 0; i < n; i++) {
+        ((byte *)v.buf)[i] = s->ring[s->r_head % UHCI_RING_SIZE];
+        s->r_head++;
+    }
+    return mp_obj_new_bytes_from_vstr(&v);
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_read_obj, uhci_uart_read);
+
+/* ── any() → ring 잔량 ──────────────────────────────────────────────────────── */
+static mp_obj_t uhci_uart_any(mp_obj_t self_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    return mp_obj_new_int(ring_count(s));
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(uhci_uart_any_obj, uhci_uart_any);
+
+/* ── write(buf) → 전송 바이트수 (DMA, 정렬 버퍼). size 정렬 패딩=0x00(프레이밍 무해) ── */
+static mp_obj_t uhci_uart_write(mp_obj_t self_in, mp_obj_t buf_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    mp_buffer_info_t bi;
+    mp_get_buffer_raise(buf_in, &bi, MP_BUFFER_READ);
+    if (bi.len == 0) {
+        return mp_obj_new_int(0);
+    }
+    if (bi.len > UHCI_TX_SIZE) {
+        mp_raise_ValueError(MP_ERROR_TEXT("uhci write too large"));
+    }
+    /* 이전 TX 완료 대기(버퍼 재사용 보호) → 복사 → 4B 정렬로 패딩(0x00) → DMA 송신. */
+    (void)uhci_wait_all_tx_transaction_done(s->ctrl, 50);
+    memcpy(s->tx_buf, bi.buf, bi.len);
+    size_t tx_len = (bi.len + 3u) & ~((size_t)3u);   /* DMA item(4B) 정렬 */
+    if (tx_len > UHCI_TX_SIZE) tx_len = UHCI_TX_SIZE;
+    for (size_t i = bi.len; i < tx_len; i++) s->tx_buf[i] = 0x00;  /* 패딩=빈 delimiter */
+    check_esp_err(uhci_transmit(s->ctrl, s->tx_buf, tx_len));
+    return mp_obj_new_int(bi.len);
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_write_obj, uhci_uart_write);
+
+/* ── irq(cb) — RX 이벤트 시 cb 를 mp_sched 로 호출(asyncio 펌프 깨움). cb=None → 해제 ── */
+static mp_obj_t uhci_uart_irq(mp_obj_t self_in, mp_obj_t cb_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    s->irq_cb = (cb_in == mp_const_none) ? MP_OBJ_NULL : cb_in;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_irq_obj, uhci_uart_irq);
+
+/* ── deinit() — 컨트롤러/태스크/버퍼 정리 ───────────────────────────────────── */
+static mp_obj_t uhci_uart_deinit(mp_obj_t self_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    s->running = false;
+    if (s->rearm) xSemaphoreGive(s->rearm);     /* rx 태스크 깨워 종료 */
+    if (s->ctrl) { uhci_del_controller(s->ctrl); s->ctrl = NULL; }
+    if (s->dma_rx) { heap_caps_free(s->dma_rx); s->dma_rx = NULL; }
+    if (s->tx_buf) { heap_caps_free(s->tx_buf); s->tx_buf = NULL; }
+    s->irq_cb = MP_OBJ_NULL;
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(uhci_uart_deinit_obj, uhci_uart_deinit);
+
+static const mp_rom_map_elem_t uhci_uart_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_read),    MP_ROM_PTR(&uhci_uart_read_obj) },
+    { MP_ROM_QSTR(MP_QSTR_any),     MP_ROM_PTR(&uhci_uart_any_obj) },
+    { MP_ROM_QSTR(MP_QSTR_write),   MP_ROM_PTR(&uhci_uart_write_obj) },
+    { MP_ROM_QSTR(MP_QSTR_irq),     MP_ROM_PTR(&uhci_uart_irq_obj) },
+    { MP_ROM_QSTR(MP_QSTR_deinit),  MP_ROM_PTR(&uhci_uart_deinit_obj) },
+    { MP_ROM_QSTR(MP_QSTR___del__), MP_ROM_PTR(&uhci_uart_deinit_obj) },
+};
+static MP_DEFINE_CONST_DICT(uhci_uart_locals_dict, uhci_uart_locals_dict_table);
+
+MP_DEFINE_CONST_OBJ_TYPE(
+    uhci_uart_type,
+    MP_QSTR_Uart,
+    MP_TYPE_FLAG_NONE,
+    make_new, uhci_uart_make_new,
+    locals_dict, &uhci_uart_locals_dict
+);
+
+static const mp_rom_map_elem_t uhci_module_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_uhci) },
+    { MP_ROM_QSTR(MP_QSTR_Uart),     MP_ROM_PTR(&uhci_uart_type) },
+};
+static MP_DEFINE_CONST_DICT(uhci_module_globals, uhci_module_globals_table);
+
+const mp_obj_module_t uhci_user_cmodule = {
+    .base = { &mp_type_module },
+    .globals = (mp_obj_dict_t *)&uhci_module_globals,
+};
+
+MP_REGISTER_MODULE(MP_QSTR_uhci, uhci_user_cmodule);

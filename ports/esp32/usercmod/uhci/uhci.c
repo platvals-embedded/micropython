@@ -187,12 +187,15 @@ static mp_obj_t uhci_uart_write(mp_obj_t self_in, mp_obj_t buf_in) {
     if (bi.len > UHCI_TX_SIZE) {
         mp_raise_ValueError(MP_ERROR_TEXT("uhci write too large"));
     }
-    /* 이전 TX 완료 대기(버퍼 재사용 보호) → 복사 → 4B 정렬로 패딩(0x00) → DMA 송신. */
+    /* 이전 TX 완료 대기(버퍼 재사용 보호) → 복사 → 정렬 패딩(0x00) → DMA 송신.
+       uhci_transmit 은 write_buffer 와 **write_size** 둘 다 int_mem_align(gdma 제약, 값 미상)의
+       배수를 요구한다. 값을 모르므로 캐시라인 상한 UHCI_DMA_ALIGN(64)의 배수로 패딩하면 어떤
+       int_mem_align(≤64)에도 안전하다. 패딩 0x00 은 수신측 FrameRx 가 빈 delimiter 로 무시(무해). */
     (void)uhci_wait_all_tx_transaction_done(s->ctrl, 50);
     memcpy(s->tx_buf, bi.buf, bi.len);
-    size_t tx_len = (bi.len + 3u) & ~((size_t)3u);   /* DMA item(4B) 정렬 */
+    size_t tx_len = (bi.len + (UHCI_DMA_ALIGN - 1u)) & ~((size_t)(UHCI_DMA_ALIGN - 1u));
     if (tx_len > UHCI_TX_SIZE) tx_len = UHCI_TX_SIZE;
-    for (size_t i = bi.len; i < tx_len; i++) s->tx_buf[i] = 0x00;  /* 패딩=빈 delimiter */
+    for (size_t i = bi.len; i < tx_len; i++) s->tx_buf[i] = 0x00;  /* 패딩=빈 delimiter(무해) */
     check_esp_err(uhci_transmit(s->ctrl, s->tx_buf, tx_len));
     return mp_obj_new_int(bi.len);
 }

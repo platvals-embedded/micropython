@@ -32,8 +32,11 @@
 /* 진단 출력은 mp_printf(&mp_plat_print, ...) 로 — MicroPython print() 와 같은 콘솔 채널이라
    IDF 로그레벨(CONFIG_LOG_DEFAULT_LEVEL=ERROR 라 ESP_LOGI 억제됨)과 무관하게 항상 보인다. */
 
-#define UHCI_RING_SIZE   2048u            /* C-side RX 바이트 ring (소비=read) */
-#define UHCI_DMA_RX_SIZE 1024u            /* mount 하는 DMA 수신버퍼(프레임 1개분 여유) */
+#define UHCI_RING_SIZE   2048u            /* RX 소프트 소비링(STM32 circular ring 대응): DMA→여기 복사,
+                                             read 가 소비. asyncio 소비 지연을 흡수하는 안전버퍼 */
+#define UHCI_DMA_RX_SIZE 256u             /* per-transaction 착지버퍼(순환 아님 — 프레임마다 re-mount).
+                                             idle_eof=프레임 1개/transaction, 최대 프레임 ~74B
+                                             (COBS(70+CRC2)+0x00) 라 256 충분(구 1024 는 ~14배 과대) */
 #define UHCI_TX_SIZE     256u             /* DMA 송신버퍼(프레임 ≤ CTRL_INLINE_MSG_MAX) */
 #define UHCI_DMA_ALIGN   64u              /* 캐시라인 여유 정렬 */
 

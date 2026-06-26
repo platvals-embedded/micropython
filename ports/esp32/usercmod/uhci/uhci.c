@@ -27,7 +27,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_log.h"
 #include <string.h>
+
+static const char *TAG = "uhci_mp";   /* ESP_LOGx 태그 — 시리얼 콘솔에 런타임 진단 출력 */
 
 #define UHCI_RING_SIZE   2048u            /* C-side RX 바이트 ring (소비=read) */
 #define UHCI_DMA_RX_SIZE 1024u            /* mount 하는 DMA 수신버퍼(프레임 1개분 여유) */
@@ -46,6 +49,8 @@ typedef struct _uhci_uart_obj_t {
     TaskHandle_t rx_task;
     mp_obj_t irq_cb;                       /* user irq (mp_sched 로 호출) 또는 MP_OBJ_NULL */
     volatile bool running;
+    volatile bool task_done;               /* rx 태스크 종료 표시(deinit 가 join) */
+    volatile uint32_t rx_evt, rx_bytes, tx_cnt;   /* 진단 카운터(stats()) */
 } uhci_uart_obj_t;
 
 const mp_obj_type_t uhci_uart_type;
@@ -68,7 +73,9 @@ static void ring_push(uhci_uart_obj_t *s, const uint8_t *p, uint32_t n) {
 static bool uhci_rx_cb(uhci_controller_handle_t ctrl, const uhci_rx_event_data_t *edata, void *user) {
     uhci_uart_obj_t *s = (uhci_uart_obj_t *)user;
     BaseType_t woken = pdFALSE;
+    s->rx_evt++;                                       /* 진단(ISR 안전 — 단순 증가) */
     if (edata->recv_size) {
+        s->rx_bytes += (uint32_t)edata->recv_size;
         ring_push(s, edata->data, (uint32_t)edata->recv_size);
     }
     if (edata->flags.totally_received) {
@@ -83,12 +90,15 @@ static bool uhci_rx_cb(uhci_controller_handle_t ctrl, const uhci_rx_event_data_t
 /* ── rx 태스크: EOF 마다 uhci_receive 재-mount (uhci_receive 는 ISR-safe 아님) ── */
 static void uhci_rx_task(void *arg) {
     uhci_uart_obj_t *s = (uhci_uart_obj_t *)arg;
+    ESP_LOGI(TAG, "rx task start (port=%d)", s->uart_port);
     (void)uhci_receive(s->ctrl, s->dma_rx, UHCI_DMA_RX_SIZE);   /* 초기 mount */
     while (s->running) {
-        if (xSemaphoreTake(s->rearm, portMAX_DELAY) == pdTRUE && s->running) {
+        /* 100ms 타임아웃 — sem 을 놓쳐도 running 을 주기 점검(deinit 종료 보장). */
+        if (xSemaphoreTake(s->rearm, pdMS_TO_TICKS(100)) == pdTRUE && s->running) {
             (void)uhci_receive(s->ctrl, s->dma_rx, UHCI_DMA_RX_SIZE);
         }
     }
+    s->task_done = true;                                /* deinit 가 free 전에 이걸 기다린다 */
     vTaskDelete(NULL);
 }
 
@@ -111,6 +121,8 @@ static mp_obj_t uhci_uart_make_new(const mp_obj_type_t *type, size_t n_args, siz
     s->irq_cb = MP_OBJ_NULL;
     s->running = true;
     s->rx_task = NULL;
+    s->task_done = false;
+    s->rx_evt = s->rx_bytes = s->tx_cnt = 0;
 
     /* UART 파라미터/핀 (driver_install 안 함 — UHCI 가 DMA 경로 소유) */
     uart_config_t uc = {
@@ -148,6 +160,8 @@ static mp_obj_t uhci_uart_make_new(const mp_obj_type_t *type, size_t n_args, siz
     check_esp_err(uhci_register_event_callbacks(s->ctrl, &cbs, s));
 
     xTaskCreate(uhci_rx_task, "uhci_rx", 3072, s, 12, &s->rx_task);
+    ESP_LOGI(TAG, "Uart(port=%d baud=%d tx=%d rx=%d) ready",
+             s->uart_port, args[ARG_baud].u_int, args[ARG_tx].u_int, args[ARG_rx].u_int);
     return MP_OBJ_FROM_PTR(s);
 }
 
@@ -197,9 +211,22 @@ static mp_obj_t uhci_uart_write(mp_obj_t self_in, mp_obj_t buf_in) {
     if (tx_len > UHCI_TX_SIZE) tx_len = UHCI_TX_SIZE;
     for (size_t i = bi.len; i < tx_len; i++) s->tx_buf[i] = 0x00;  /* 패딩=빈 delimiter(무해) */
     check_esp_err(uhci_transmit(s->ctrl, s->tx_buf, tx_len));
+    s->tx_cnt++;
     return mp_obj_new_int(bi.len);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_write_obj, uhci_uart_write);
+
+/* ── stats() → {rx_evt, rx_bytes, tx_cnt, ring} (런타임 진단 — 로그가 부족할 때 REPL 쿼리) ── */
+static mp_obj_t uhci_uart_stats(mp_obj_t self_in) {
+    uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+    mp_obj_t d = mp_obj_new_dict(4);
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_rx_evt),   mp_obj_new_int(s->rx_evt));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_rx_bytes), mp_obj_new_int(s->rx_bytes));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_tx_cnt),   mp_obj_new_int(s->tx_cnt));
+    mp_obj_dict_store(d, MP_ROM_QSTR(MP_QSTR_ring),     mp_obj_new_int(ring_count(s)));
+    return d;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(uhci_uart_stats_obj, uhci_uart_stats);
 
 /* ── irq(cb) — RX 이벤트 시 cb 를 mp_sched 로 호출(asyncio 펌프 깨움). cb=None → 해제 ── */
 static mp_obj_t uhci_uart_irq(mp_obj_t self_in, mp_obj_t cb_in) {
@@ -213,11 +240,20 @@ static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_irq_obj, uhci_uart_irq);
 static mp_obj_t uhci_uart_deinit(mp_obj_t self_in) {
     uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
     s->running = false;
-    if (s->rearm) xSemaphoreGive(s->rearm);     /* rx 태스크 깨워 종료 */
+    /* ★순서 중요(use-after-free 방지): 먼저 컨트롤러 삭제 → DMA/ISR 정지(더는 rx 콜백/uhci_receive
+       없음). 그 다음 rx 태스크를 깨워 종료시키고 **종료를 기다린(join) 뒤** DMA 버퍼를 free 한다.
+       (이전엔 태스크/ISR 가 살아있는데 버퍼를 free 해 store-fault 크래시.) */
     if (s->ctrl) { uhci_del_controller(s->ctrl); s->ctrl = NULL; }
+    if (s->rearm) xSemaphoreGive(s->rearm);
+    if (s->rx_task) {
+        for (int i = 0; i < 100 && !s->task_done; i++) mp_hal_delay_ms(2);  /* ≤200ms join */
+        s->rx_task = NULL;
+    }
     if (s->dma_rx) { heap_caps_free(s->dma_rx); s->dma_rx = NULL; }
     if (s->tx_buf) { heap_caps_free(s->tx_buf); s->tx_buf = NULL; }
     s->irq_cb = MP_OBJ_NULL;
+    ESP_LOGI(TAG, "deinit (rx_evt=%u rx_bytes=%u tx=%u)",
+             (unsigned)s->rx_evt, (unsigned)s->rx_bytes, (unsigned)s->tx_cnt);
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(uhci_uart_deinit_obj, uhci_uart_deinit);
@@ -226,6 +262,7 @@ static const mp_rom_map_elem_t uhci_uart_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_read),    MP_ROM_PTR(&uhci_uart_read_obj) },
     { MP_ROM_QSTR(MP_QSTR_any),     MP_ROM_PTR(&uhci_uart_any_obj) },
     { MP_ROM_QSTR(MP_QSTR_write),   MP_ROM_PTR(&uhci_uart_write_obj) },
+    { MP_ROM_QSTR(MP_QSTR_stats),   MP_ROM_PTR(&uhci_uart_stats_obj) },
     { MP_ROM_QSTR(MP_QSTR_irq),     MP_ROM_PTR(&uhci_uart_irq_obj) },
     { MP_ROM_QSTR(MP_QSTR_deinit),  MP_ROM_PTR(&uhci_uart_deinit_obj) },
     { MP_ROM_QSTR(MP_QSTR___del__), MP_ROM_PTR(&uhci_uart_deinit_obj) },

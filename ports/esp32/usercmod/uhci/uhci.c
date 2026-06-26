@@ -238,18 +238,53 @@ static MP_DEFINE_CONST_FUN_OBJ_2(uhci_uart_irq_obj, uhci_uart_irq);
 /* ── deinit() — 컨트롤러/태스크/버퍼 정리 ───────────────────────────────────── */
 static mp_obj_t uhci_uart_deinit(mp_obj_t self_in) {
     uhci_uart_obj_t *s = MP_OBJ_TO_PTR(self_in);
+
+    /* ★ 재생성 크래시 근본원인: rx_task 가 EOF 마다 uhci_receive 를 재-mount 해 RX FSM 이
+       영구 armed(UHCI_RX_FSM_RUN). 이 상태의 uhci_del_controller 는 ESP_ERR_INVALID_STATE 로
+       조기 리턴 → GDMA/HW/platform 슬롯/컨트롤러 메모리가 정리 안 된 채 남고, 우리는 그 위에서
+       살아있는 GDMA 가 가리키는 dma_rx 를 free → use-after-free → 다음 make_new 가 ROM memcpy 중
+       store-fault. 수정: (1) 먼저 rx_task 정지/조인해 새 mount 를 막고, (2) idle-EOF 로 RX FSM 이
+       ENABLE 로 복귀하도록 del 을 재시도하여 ESP_OK 를 강제한 뒤, (3) 그제서야 버퍼를 free. */
+
+    /* (1) rx 태스크 정지: 재-mount 금지 표시 → 깨움 → 종료(join). 이로써 더는 새 uhci_receive 가
+           일어나지 않는다(uhci.c:96 의 `&& s->running` 가드가 false 를 본다). */
     s->running = false;
-    /* ★순서 중요(use-after-free 방지): 먼저 컨트롤러 삭제 → DMA/ISR 정지(더는 rx 콜백/uhci_receive
-       없음). 그 다음 rx 태스크를 깨워 종료시키고 **종료를 기다린(join) 뒤** DMA 버퍼를 free 한다.
-       (이전엔 태스크/ISR 가 살아있는데 버퍼를 free 해 store-fault 크래시.) */
-    if (s->ctrl) { uhci_del_controller(s->ctrl); s->ctrl = NULL; }
     if (s->rearm) xSemaphoreGive(s->rearm);
     if (s->rx_task) {
         for (int i = 0; i < 100 && !s->task_done; i++) mp_hal_delay_ms(2);  /* ≤200ms join */
         s->rx_task = NULL;
     }
+
+    /* (2) 컨트롤러 삭제. RX 가 아직 armed(RUN)면 IDF 가 ESP_ERR_INVALID_STATE 를 반환한다.
+           idle_eof 모드이므로 회선이 idle 이면 진행 중 트랜잭션이 idle-EOF 콜백을 한 번 타고
+           RX FSM 이 ENABLE 로 복귀(IDF uhci.c:154-157) → del 통과. STM32 가 송신을 멈춘 상태여야
+           idle 이 보장되므로, del 성공까지 짧게 재시도(≈최대 600ms)한다. del 이 GDMA RX/TX 채널을
+           실제로 떼어내야 dma_rx 를 가리키던 디스크립터가 사라져 이후 free 가 안전해진다.
+           ESP32-C5 는 SOC_UHCI_NUM==1 이라 del 성공이 재-new 가능의 전제조건이기도 하다. */
+    if (s->ctrl) {
+        esp_err_t derr = ESP_ERR_INVALID_STATE;
+        for (int i = 0; i < 50; i++) {                 /* 50 × 12ms ≈ 600ms */
+            derr = uhci_del_controller(s->ctrl);
+            if (derr == ESP_OK) break;
+            mp_hal_delay_ms(12);                       /* idle-EOF 가 RX FSM 을 ENABLE 로 되돌릴 시간 */
+        }
+        if (derr != ESP_OK) {
+            /* del 이 끝내 실패: GDMA 가 아직 dma_rx 를 참조 중일 수 있어 free 하면 use-after-free.
+               버퍼·세마포어를 의도적으로 누수시켜(컨트롤러는 그대로 점유) 크래시 대신 leak 을
+               택한다. 보통 STM32 송신이 안 멈춰 회선 idle 이 안 온 경우이며, 호출측이 먼저 상대
+               송신을 중단시켜야 한다. */
+            mp_printf(&mp_plat_print, "[uhci] deinit WARN: del_controller=%d (RX still armed); leaking buffers\n", (int)derr);
+            s->ctrl = NULL;            /* 핸들은 버린다(슬롯은 점유된 채로 남음) */
+            s->irq_cb = MP_OBJ_NULL;
+            return mp_const_none;
+        }
+        s->ctrl = NULL;
+    }
+
+    /* (3) del 이 GDMA 를 떼어낸 뒤에만 DMA 버퍼 free. 마지막으로 rearm 세마포어 해제(기존 누수). */
     if (s->dma_rx) { heap_caps_free(s->dma_rx); s->dma_rx = NULL; }
     if (s->tx_buf) { heap_caps_free(s->tx_buf); s->tx_buf = NULL; }
+    if (s->rearm)  { vSemaphoreDelete(s->rearm); s->rearm = NULL; }
     s->irq_cb = MP_OBJ_NULL;
     mp_printf(&mp_plat_print, "[uhci] deinit rx_evt=%u rx_bytes=%u tx=%u\n",
               (unsigned)s->rx_evt, (unsigned)s->rx_bytes, (unsigned)s->tx_cnt);
